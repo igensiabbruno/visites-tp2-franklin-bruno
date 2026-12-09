@@ -75,3 +75,38 @@
 * **Q1 — Durée et étape la plus coûteuse :** ~50–60s par job ; l'installation des dépendances et surtout l'initialisation des hooks `pre-commit` prennent la majorité du temps (le test `pytest` lui-même dure < 1s).
 * **Q2 — Qu'est-ce qui empêche un membre de contourner le pipeline ?** Le **ruleset** sur `main` (PR obligatoire + `required_status_checks` + suppression des droits de bypass).
 * **Q3 — Adaptations pour GitLab CI ou Gitea Actions :** pour **Gitea Actions**, quasi aucun changement (syntaxe compatible dans `.gitea/workflows/`) ; pour **GitLab CI**, réécriture complète en `.gitlab-ci.yml` (`stages`, `image`, `cache`, `artifacts`, `parallel:matrix`), en conservant exactement les mêmes étapes.
+
+## TP 04 — Conteneuriser et composer
+
+### Mesures avant / après
+
+| Critère | Avant (image naïve) | Après (image corrigée) |
+|---|---|---|
+| Taille sur disque | 1,89 Go | 242 Mo |
+| Taille compressée | 490 Mo | 57,5 Mo |
+| Couches (`docker history`) | 17 | 18 |
+| Utilisateur du processus | root (uid 0) | appuser (uid 10001) |
+| Contenu de `/app` | `.git`, tests, `.venv`, docs, rapports de couverture | vide (le code est dans le paquet installé) |
+| Python | 3.13.18, tag flottant `python:3.13` | 3.13.18, base `python:3.13-slim` épinglée par digest |
+| Contexte de build | 118,75 Mo | quelques ko |
+| Construction à froid | 126 s | 86 s |
+| Reconstruction après modif de code | 3 étapes sur 4 rejouées, `pip install` 59 s | dépendances en cache, seuls `COPY app/` et l'installation du projet rejoués (~41 s) |
+| Healthcheck | aucun | `healthy` |
+
+Le premier Dockerfile corrigé n'installait que les dépendances : `version("visites")` levait `PackageNotFoundError` et le conteneur passait `unhealthy`. Le healthcheck a bien détecté l'application cassée, et le correctif a été d'installer aussi le projet dans l'étape builder.
+
+Compose 2.40.3 : le message « Building with Bake » n'apparaît pas, mais le build passe bien par Bake (`load local bake definitions`).
+
+### Image publiée sur GHCR
+
+Tags `sha-449617b` et `0.1.1` sur le même digest : `sha256:cd7e4c9bd025741be9bd2f5728c455b06e5e95440871cec3c068792e14f7f827`. Le pull par digest fonctionne. Le paquet n'a pas été rendu visible à Franklin (pas le temps).
+
+### Questions d'observation
+
+* **Comment connaître le digest d'une image, et à quoi correspond-il ?** Avec `docker buildx imagetools inspect <image>` (ligne `Digest:`), ou `docker image inspect` pour une image déjà tirée. C'est l'empreinte SHA-256 du manifeste de l'image : elle identifie un contenu précis et ne change pas, alors qu'un tag comme `3.13-slim` peut pointer vers une autre image demain.
+* **Pourquoi ne pas mettre `REDIS_URL` en dur dans le Dockerfile ?** L'image doit rester la même en dev, en test et en production, seule la configuration change. Une valeur figée dans l'image oblige à la reconstruire pour changer d'environnement, et y laisserait un éventuel mot de passe.
+* **Où ira le vrai mot de passe Redis en production ?** Dans un gestionnaire de secrets (Docker secrets, secrets de l'orchestrateur ou coffre type Vault), injecté à l'exécution. Il ne va ni dans l'image, ni dans le dépôt, ni dans `compose.yaml`.
+* **À quoi sert un fichier Bake si Compose sait déjà construire ?** Compose délègue déjà le build à Bake (on le voit avec `load local bake definitions`). Le fichier `docker-bake.hcl` ajoute ce que Compose ne décrit pas bien : variables, plusieurs plateformes (`amd64`, `arm64`), plusieurs cibles, et surtout le cache distant partagé entre machines et CI.
+* **Q1 — De combien l'image a-t-elle diminué, et quelle modification a eu le plus d'effet ?** De 1,89 Go à 242 Mo sur disque (de 490 Mo à 57,5 Mo en compressé). Je n'ai pas mesuré chaque changement séparément, mais c'est très probablement le passage à `python:3.13-slim` qui pèse le plus, puisque l'image complète fait à elle seule environ 1 Go. Le multi-étapes retire les outils de build, et le `.dockerignore` évite d'embarquer `.git`, `.venv` et les rapports de couverture (le contexte de build est passé de 118,75 Mo à quelques ko). Limite : l'objectif de moins de 200 Mo n'est pas atteint si on lit la taille décompressée (242 Mo), il l'est en taille compressée (57,5 Mo).
+* **Q2 — Pourquoi deux tags pour une même image, et pourquoi déployer par digest ?** Le tag raconte l'histoire : `sha-449617b` renvoie au commit, `0.1.1` à la version publiée. Mais un tag est mobile, on peut le republier sur un autre contenu (le tag `sha-449617b` a d'ailleurs changé de digest entre le build de `main` et celui du tag `v0.1.1`). Le digest est la seule référence immuable : déployer par digest garantit qu'on lance exactement l'image qui a été testée.
+* **Q3 — Qu'est-ce qu'une image ne doit jamais contenir ?** Des secrets (mots de passe, clés, `.env`), le dossier `.git`, les outils de construction, les tests et le code inutile, et un shell ou des utilitaires dont l'application n'a pas besoin. Moins il y a de choses dans l'image, moins il y a de surface d'attaque. Les Docker Hardened Images vont plus loin : pas de shell du tout, donc un attaquant qui entre dans le conteneur n'a presque rien à utiliser. Notre image, elle, contient encore un shell et `pip`.
